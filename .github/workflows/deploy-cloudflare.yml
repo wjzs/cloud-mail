@@ -214,9 +214,23 @@ jobs:
           grep -E "^compatibility_date" wrangler-action.toml || echo "(missing)"
           echo "--- [assets] section ---"
           sed -n '/^\[assets\]/,/^$/p' wrangler-action.toml
-          if ! grep -qE '^run_worker_first *= *true' wrangler-action.toml; then
+          # upstream v3.6.2 把 run_worker_first 从 true 改成路径数组，两种写法都算合规
+          if ! grep -qE '^run_worker_first *= *(true|\[)' wrangler-action.toml; then
             echo "::error::run_worker_first is missing from [assets]; API routes will be shadowed by static assets."
             exit 1
+          fi
+          # 数组形式时，必须覆盖所有要走 Worker 的路径，否则某个路由会被静态资源吞掉
+          RWF_LINE=$(grep -E '^run_worker_first *= *\[' wrangler-action.toml || true)
+          if [ -n "$RWF_LINE" ]; then
+            echo "run_worker_first is an array, checking required paths:"
+            echo "  $RWF_LINE"
+            for p in '/api/*' '/oss/*' '/static/*' '/attachments/*' '/proxy' '/realtime'; do
+              case "$RWF_LINE" in
+                *"$p"*) echo "  ✅ $p" ;;
+                *) echo "::error::run_worker_first array is missing $p; that route would be shadowed by static assets."
+                   exit 1 ;;
+              esac
+            done
           fi
           if ! grep -qE '^not_found_handling *= *"single-page-application"' wrangler-action.toml; then
             echo "::error::not_found_handling is missing from [assets]; SPA fallback will break."
@@ -286,7 +300,25 @@ jobs:
           echo "not_found_handling: $NFH"
           echo "compatibility_date: $COMPAT"
 
-          if [ "$RWF" != "true" ] || [ "$NFH" != "single-page-application" ]; then
+          # upstream v3.6.2 起 run_worker_first 可能是布尔 true，也可能是路径数组；
+          # 两种形态都要认，否则会误判为路由错误而错误回滚。
+          RWF_OK=false
+          if [ "$RWF" = "true" ]; then
+            RWF_OK=true
+          elif echo "$RWF" | grep -q '^\[.*'; then
+            # 数组形态：确认关键路径都在
+            MISSING=""
+            for p in '/api/*' '/oss/*' '/static/*' '/attachments/*' '/proxy' '/realtime'; do
+              echo "$RWF" | grep -qF "$p" || MISSING="$MISSING $p"
+            done
+            if [ -z "$MISSING" ]; then
+              RWF_OK=true
+            else
+              echo "::error::run_worker_first array is missing:$MISSING"
+            fi
+          fi
+
+          if [ "$RWF_OK" != "true" ] || [ "$NFH" != "single-page-application" ]; then
             echo "::error::Assets routing is wrong (run_worker_first=$RWF, not_found_handling=$NFH). /api/* would be shadowed by static assets."
             PREV="${{ steps.deploy.outputs.prev_version }}"
             if [ -n "$PREV" ]; then
