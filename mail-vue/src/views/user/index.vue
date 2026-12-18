@@ -2,6 +2,8 @@
   <div class="user-box">
     <div class="header-actions">
       <Icon class="icon" icon="ion:add-outline" width="23" height="23" @click="openAdd"/>
+      <Icon class="icon icon-batch" icon="mingcute:add-circle-line" width="22" height="22"
+            :title="t('batchAddUser')" @click="openBatchAdd"/>
       <div class="search">
         <el-input
             v-model="params.email"
@@ -199,6 +201,66 @@
         </el-button>
       </div>
     </el-dialog>
+    <el-dialog class="batch-dialog" v-model="showBatchAdd" :title="t('batchAddUser')" width="620"
+               @closed="resetBatchForm">
+      <div class="batch-container">
+        <el-alert class="batch-tip" :title="t('batchAddTip')" type="info" :closable="false" show-icon/>
+
+        <div class="batch-row">
+          <span class="batch-label">{{ t('batchDefaultDomain') }}</span>
+          <el-select v-model="batchForm.domain" :placeholder="t('select')" class="batch-domain">
+            <el-option v-for="item in domainList" :key="item" :label="item" :value="item.replace('@','')"/>
+          </el-select>
+          <span class="batch-hint">{{ t('batchDomainHint') }}</span>
+        </div>
+
+        <el-input
+            class="batch-textarea"
+            v-model="batchForm.text"
+            type="textarea"
+            :rows="9"
+            resize="vertical"
+            :placeholder="t('batchPlaceholder')"
+        />
+
+        <div class="batch-row">
+          <el-input v-model="batchForm.password" type="text" class="batch-pwd"
+                    :placeholder="t('batchPasswordPlaceholder')"/>
+          <el-checkbox v-model="batchForm.overwritePassword">{{ t('batchOverwritePwd') }}</el-checkbox>
+        </div>
+
+        <div class="batch-row">
+          <el-select v-model="batchForm.type" :placeholder="t('perm')" class="batch-role">
+            <el-option v-for="item in roleList" :label="item.name" :value="item.roleId" :key="item.roleId"/>
+          </el-select>
+          <span class="batch-count" :class="batchPreview.cls">{{ batchPreview.text }}</span>
+        </div>
+
+        <div class="batch-preview" v-if="batchPreview.invalid.length">
+          <span class="batch-preview-title">{{ t('batchInvalidList') }}</span>
+          <span class="batch-preview-item" v-for="item in batchPreview.invalid.slice(0, 20)" :key="item">{{ item }}</span>
+          <span v-if="batchPreview.invalid.length > 20" class="batch-preview-more">
+            +{{ batchPreview.invalid.length - 20 }}
+          </span>
+        </div>
+
+        <el-button class="btn" type="primary" @click="submitBatch" :loading="batchLoading"
+        >{{ t('batchCreate') }}
+        </el-button>
+
+        <div class="batch-result" v-if="batchResult">
+          <div class="batch-result-line">
+            <span class="ok">{{ t('batchCreated') }}: {{ batchResult.created }}</span>
+            <span v-if="batchResult.updated">{{ t('batchUpdated') }}: {{ batchResult.updated }}</span>
+            <span class="skip">{{ t('batchSkipped') }}: {{ batchResult.skipped }}</span>
+            <span class="fail">{{ t('batchFailed') }}: {{ batchResult.failed }}</span>
+          </div>
+          <div class="batch-result-pwd" v-if="batchResult.password">
+            {{ t('batchPwdUsed') }}: <code>{{ batchResult.password }}</code>
+          </div>
+        </div>
+      </div>
+    </el-dialog>
     <el-dialog class="account-dialog" v-model="accountShow" :title="t('userAccount')" @closed="resetAccountList" >
       <el-table :data="accountList" style="height: 480px" v-loading="accountLoading" element-loading-background="transparent" :empty-text="accountLoading ? '' : null">
         <el-table-column property="email" :label="t('emailAccount')" >
@@ -377,7 +439,7 @@
 </template>
 
 <script setup>
-import {defineOptions, h, reactive, ref, watch} from 'vue'
+import {computed, defineOptions, h, reactive, ref, watch} from 'vue'
 import {
   userList,
   userDelete,
@@ -385,6 +447,8 @@ import {
   userSetStatus,
   userSetType,
   userAdd,
+  userBatchAdd,
+  userBatchPreview,
   userRestSendCount,
   userRestore,
   userDeleteAccount,
@@ -483,6 +547,18 @@ const userForm = reactive({
 })
 
 const showAdd = ref(false)
+// [custom] 批量添加
+const showBatchAdd = ref(false)
+const batchLoading = ref(false)
+const batchResult = ref(null)
+const batchForm = reactive({
+  text: '',
+  domain: (settingStore.domainList[0] || '').replace('@', ''),
+  password: '',
+  overwritePassword: false,
+  type: null,
+})
+const batchParsed = ref({emails: [], invalid: [], duplicated: 0})
 const accountShow = ref(false)
 const addLoading = ref(false);
 const setTypeShow = ref(false)
@@ -713,6 +789,153 @@ function resetAddForm() {
 function openAdd() {
   showAdd.value = true
 }
+
+/* ==================== [custom] 批量添加邮箱 ==================== */
+
+// 实时预览：把输入的每行解析成邮箱，前端先算一遍，不用等接口就有即时反馈
+const batchPreview = computed(() => {
+  const domain = batchForm.domain
+  const seen = new Set()
+  const emails = []
+  let duplicated = 0
+  const invalid = []
+
+  const lines = (batchForm.text || '').split(/[\r\n,;\t]+/)
+  for (const raw of lines) {
+    const line = raw.replace(/(^|\s)(#|\/\/).*$/, '').trim()
+    if (!line) continue
+
+    let candidates = [line]
+    const range = line.match(/^(.*?)\{(\d+)-(\d+)\}(.*)$/)
+    if (range) {
+      const start = Number(range[2])
+      const end = Number(range[3])
+      if (Number.isInteger(start) && Number.isInteger(end) && end >= start && end - start <= 200) {
+        const pad = range[2].length > 1 && range[2].startsWith('0') ? range[2].length : 0
+        candidates = []
+        for (let i = start; i <= end; i++) {
+          const num = pad ? String(i).padStart(pad, '0') : String(i)
+          candidates.push(`${range[1]}${num}${range[4]}`)
+        }
+      }
+    }
+
+    for (const candidate of candidates) {
+      let email = candidate.toLowerCase()
+      if (!email.includes('@')) {
+        if (!domain) {
+          invalid.push(candidate)
+          continue
+        }
+        email = `${email}@${domain}`
+      }
+      const parts = email.split('@')
+      const localPart = parts[0]
+      const ok = parts.length === 2 && localPart && localPart.length <= 64 &&
+          /^[a-z0-9._%+-]+$/i.test(localPart) &&
+          !localPart.startsWith('.') && !localPart.endsWith('.') && !localPart.includes('..') &&
+          /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(parts[1])
+      if (!ok) {
+        invalid.push(candidate)
+        continue
+      }
+      if (seen.has(email)) {
+        duplicated += 1
+        continue
+      }
+      seen.add(email)
+      emails.push(email)
+    }
+  }
+
+  let text
+  let cls = ''
+  if (emails.length === 0) {
+    text = t('batchCountEmpty')
+    cls = 'empty'
+  } else if (emails.length > 200) {
+    text = t('batchCountOver', {num: emails.length, max: 200})
+    cls = 'over'
+  } else {
+    text = t('batchCountReady', {num: emails.length})
+    if (duplicated) text += ` · ${t('batchCountDup', {num: duplicated})}`
+  }
+
+  return {emails, invalid, duplicated, text, cls}
+})
+
+function openBatchAdd() {
+  if (batchForm.type === null && roleList.length > 0) {
+    const defaultRole = roleList.find(role => role.isDefault === 1) || roleList[0]
+    batchForm.type = defaultRole.roleId
+  }
+  showBatchAdd.value = true
+}
+
+function resetBatchForm() {
+  batchForm.text = ''
+  batchForm.password = ''
+  batchForm.overwritePassword = false
+  batchResult.value = null
+  batchParsed.value = {emails: [], invalid: [], duplicated: 0}
+}
+
+function submitBatch() {
+  if (batchLoading.value) return
+
+  if (!batchForm.text.trim()) {
+    ElMessage({message: t('batchEmptyInput'), type: 'error', plain: true})
+    return
+  }
+
+  if (batchPreview.value.emails.length === 0) {
+    ElMessage({message: t('batchEmptyInput'), type: 'error', plain: true})
+    return
+  }
+
+  if (batchPreview.value.emails.length > 200) {
+    ElMessage({message: t('batchCountOver', {num: batchPreview.value.emails.length, max: 200}), type: 'error', plain: true})
+    return
+  }
+
+  if (batchForm.password && batchForm.password.length < 6) {
+    ElMessage({message: t('pwdLengthMsg'), type: 'error', plain: true})
+    return
+  }
+
+  if (!batchForm.type) {
+    ElMessage({message: t('emptyRole'), type: 'error', plain: true})
+    return
+  }
+
+  batchLoading.value = true
+  batchResult.value = null
+
+  userBatchAdd({
+    text: batchForm.text,
+    domain: batchForm.domain,
+    password: batchForm.password,
+    overwritePassword: batchForm.overwritePassword,
+    type: batchForm.type
+  }).then(data => {
+    batchResult.value = data
+    const msg = t('batchResultMsg', {created: data.created, skipped: data.skipped, failed: data.failed})
+    ElMessage({
+      message: msg,
+      type: data.created > 0 ? 'success' : 'warning',
+      plain: true
+    })
+    if (data.created > 0) {
+      batchForm.text = ''
+      getUserList(false)
+    }
+  }).finally(() => {
+    batchLoading.value = false
+  })
+}
+
+/* ==================== 批量添加结束 ==================== */
+
 
 function submit() {
 
@@ -1328,5 +1551,131 @@ function adjustWidth() {
 
 :deep(.el-message-box__container) {
   align-items: start;
+}
+
+/* [custom] 批量添加邮箱 */
+.batch-container {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-tip {
+  margin-bottom: 2px;
+}
+
+.batch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.batch-label {
+  font-size: 13px;
+  opacity: 0.75;
+  white-space: nowrap;
+}
+
+.batch-hint {
+  font-size: 12px;
+  opacity: 0.55;
+}
+
+.batch-domain {
+  width: 200px;
+}
+
+.batch-role {
+  width: 180px;
+}
+
+.batch-pwd {
+  flex: 1;
+  min-width: 200px;
+}
+
+.batch-count {
+  font-size: 13px;
+  margin-left: auto;
+  color: var(--el-color-primary);
+  white-space: nowrap;
+
+  &.empty {
+    color: var(--el-text-color-placeholder);
+  }
+
+  &.over {
+    color: var(--el-color-danger);
+  }
+}
+
+.batch-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  max-height: 90px;
+  overflow-y: auto;
+}
+
+.batch-preview-title {
+  color: var(--el-color-danger);
+  font-weight: 500;
+}
+
+.batch-preview-item {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
+  word-break: break-all;
+}
+
+.batch-preview-more {
+  opacity: 0.6;
+}
+
+.batch-result {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-result-line {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+
+  .ok {
+    color: var(--el-color-success);
+  }
+
+  .skip {
+    opacity: 0.7;
+  }
+
+  .fail {
+    color: var(--el-color-danger);
+  }
+}
+
+.batch-result-pwd code {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--el-fill-color);
+  user-select: all;
+}
+
+:deep(.batch-dialog .el-dialog__body) {
+  padding-top: 10px;
 }
 </style>

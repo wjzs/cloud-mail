@@ -1,5 +1,6 @@
 import app from '../hono/hono';
 import userService from '../service/user-service';
+import batchUserService from '../service/batch-user-service';
 import result from '../model/result';
 import userContext from '../security/user-context';
 import accountService from '../service/account-service';
@@ -32,6 +33,19 @@ app.get('/user/list', async (c) => {
 app.post('/user/add', async (c) => {
 	await userService.add(c, await c.req.json());
 	return c.json(result.ok());
+});
+
+// [custom] 批量添加邮箱（BillionMail 风格的快速批量创建）
+app.post('/user/batchAdd', async (c) => {
+	const data = await batchUserService.batchAdd(c, await c.req.json());
+	return c.json(result.ok(data));
+});
+
+// [custom] 批量添加前先解析预览，让前端能先看到将创建哪些、哪些重复
+app.post('/user/batchPreview', async (c) => {
+	const { text, domain } = await c.req.json();
+	const data = batchUserService.parseInput(text, domain);
+	return c.json(result.ok(data));
 });
 
 app.put('/user/resetSendCount', async (c) => {
