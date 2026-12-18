@@ -49,6 +49,10 @@
 **性能相关**：D1 单条 SQL 绑定参数有上限，批量插入按 `user` 9 行/批、`account` 20 行/批切分，
 查已存在邮箱按 50 条一批做 `IN` 查询，改为一次性插入会报参数过多。单次上限 200 个（`MAX_BATCH`）。
 
+> **踩坑记录**：`mail-vue` 的 i18n 文案里出现裸 `@`（例如邮箱示例 `sales0ab@example.com`）会让
+> vue-i18n 当成 linked-message 语法解析，运行时报 `SyntaxError: Invalid linked format`，
+> 导致整个弹层渲染失败。必须写成 `{'@'}` 字面量插值。等价的 @ 例子：`sales0ab{'@'}example.com`。
+
 同步上游时这块基本不会冲突：只要 `user-api.js` 里那一行路由、`security.js` 里那两处映射还在即可。
 
 
