@@ -382,3 +382,187 @@ jobs:
         with:
           retain_days: '1'
           keep_minimum_runs: '0'
+
+  # ------------------------------------------------------------------
+  # cloud-mail-eve：独立实例（域名 du.edu.kg），复用同一份代码但有自己的
+  # D1 / KV / AI 绑定，所以单独部署。配置模板见 mail-worker/wrangler-eve.toml。
+  # 没配齐 EVE_* secrets 时这个 job 会跳过，不影响主实例。
+  # ------------------------------------------------------------------
+  Deploy-cloud-mail-eve:
+    name: 🏗️ Build and Deploy (eve / du.edu.kg)
+    runs-on: ubuntu-latest
+    needs: Deploy-cloud-mail
+    if: ${{ needs.Deploy-cloud-mail.result == 'success' }}
+
+    env:
+      EVE_NAME: ${{ secrets.EVE_NAME }}
+      EVE_DOMAIN: ${{ secrets.EVE_DOMAIN }}
+      EVE_ADMIN: ${{ secrets.EVE_ADMIN }}
+      EVE_JWT_SECRET: ${{ secrets.EVE_JWT_SECRET }}
+      EVE_D1_DATABASE_ID: ${{ secrets.EVE_D1_DATABASE_ID }}
+      EVE_KV_NAMESPACE_ID: ${{ secrets.EVE_KV_NAMESPACE_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+    steps:
+      - name: 🚚 Checkout repository
+        uses: actions/checkout@v4
+
+      - name: ⚙ Set up pnpm
+        uses: pnpm/action-setup@v4.1.0
+        with:
+          version: 11
+
+      - name: ⚙ Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: "./mail-worker/pnpm-lock.yaml"
+
+      - name: 🔧 Check eve secrets
+        id: check
+        run: |
+          MISSING=""
+          for v in EVE_ADMIN EVE_JWT_SECRET EVE_D1_DATABASE_ID EVE_KV_NAMESPACE_ID; do
+            eval "val=\$$v"
+            [ -z "$val" ] && MISSING="$MISSING $v"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::warning::eve secrets missing:$MISSING — skipping eve deployment."
+            echo "skip=true" >> $GITHUB_OUTPUT
+          else
+            echo "skip=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: 📦 Install dependencies
+        if: steps.check.outputs.skip != 'true'
+        run: pnpm install --frozen-lockfile
+        working-directory: ./mail-worker
+
+      - name: 🏗️ Build frontend
+        if: steps.check.outputs.skip != 'true'
+        run: pnpm install --frozen-lockfile && pnpm run build
+        working-directory: ./mail-vue
+
+      - name: 🛠️ Render eve config
+        if: steps.check.outputs.skip != 'true'
+        working-directory: ./mail-worker
+        run: |
+          CONFIG="wrangler-eve.toml"
+          sed -i "s|\${JWT_SECRET_EVE}|${EVE_JWT_SECRET}|g" "$CONFIG"
+          sed -i "s|\${ADMIN_EVE}|${EVE_ADMIN}|g" "$CONFIG"
+          # 用 secrets 覆盖 name / domain（模板里的默认值兜底）
+          if [ -n "$EVE_NAME" ]; then
+            sed -i "s|^name = \".*\"|name = \"${EVE_NAME}\"|" "$CONFIG"
+          fi
+          if [ -n "$EVE_DOMAIN" ]; then
+            sed -i "s|^domain = .*|domain = ${EVE_DOMAIN}|" "$CONFIG"
+          fi
+          echo "--- rendered [assets] ---"
+          sed -n '/^\[assets\]/,/^$/p' "$CONFIG"
+          if ! grep -qE '^run_worker_first *= *(true|\[)' "$CONFIG"; then
+            echo "::error::run_worker_first missing in eve config."
+            exit 1
+          fi
+          echo "✅ eve config rendered"
+
+      - name: 🔍 Verify eve config (assets routing)
+        if: steps.check.outputs.skip != 'true'
+        working-directory: ./mail-worker
+        run: |
+          CONFIG="wrangler-eve.toml"
+          if ! grep -qE '^not_found_handling *= *"single-page-application"' "$CONFIG"; then
+            echo "::error::not_found_handling missing in eve config."
+            exit 1
+          fi
+          RWF_LINE=$(grep -E '^run_worker_first *= *\[' "$CONFIG" || true)
+          if [ -n "$RWF_LINE" ]; then
+            for p in '/api/*' '/oss/*' '/static/*' '/attachments/*' '/proxy' '/realtime'; do
+              case "$RWF_LINE" in
+                *"$p"*) ;;
+                *) echo "::error::eve run_worker_first missing $p"; exit 1 ;;
+              esac
+            done
+          fi
+          echo "✅ eve assets routing config OK"
+
+      - name: 🚀 Deploy eve
+        if: steps.check.outputs.skip != 'true'
+        id: deploy
+        working-directory: ./mail-worker
+        run: |
+          EVE_SCRIPT="${EVE_NAME:-cloud-mail-eve}"
+          echo "deploying to worker: $EVE_SCRIPT"
+          PREV=$(curl -s \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EVE_SCRIPT}/deployments" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            | jq -r '.result.deployments[0].versions[0].version_id // empty')
+          echo "prev_version=${PREV}" >> $GITHUB_OUTPUT
+          echo "previous live version: ${PREV:-none}"
+
+          pnpm wrangler deploy -c wrangler-eve.toml 2>&1 | tee deploy.log | tail -30
+          EXIT=${PIPESTATUS[0]}
+          [ $EXIT -ne 0 ] && exit 1
+
+          NEW=$(grep -oE "Current Version ID: .*" deploy.log | awk '{print $NF}')
+          echo "new_version=${NEW}" >> $GITHUB_OUTPUT
+          echo "new version: ${NEW}"
+
+      - name: 🛡️ Verify eve deployment (auto-rollback)
+        if: steps.check.outputs.skip != 'true'
+        working-directory: ./mail-worker
+        run: |
+          NAME="${EVE_NAME:-cloud-mail-eve}"
+          NEW="${{ steps.deploy.outputs.new_version }}"
+          if [ -z "$NEW" ]; then
+            echo "::warning::cannot determine eve version id, skipping verification"
+            exit 0
+          fi
+
+          curl -s \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${NAME}/versions/${NEW}" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" -o eve_ver.json
+
+          BCOUNT=$(jq -r '.result.resources.bindings | length' eve_ver.json)
+          RWF=$(jq -r '.result.resources.script_runtime.assets.raw_run_worker_first // "null"' eve_ver.json)
+          echo "bindings: $BCOUNT"
+          echo "run_worker_first: $RWF"
+
+          FAIL=""
+          if [ "$BCOUNT" -lt 8 ]; then
+            FAIL="bindings only $BCOUNT (expected >=8) — looks like an empty shell"
+          fi
+          if ! echo "$RWF" | grep -qE '^(true|\[)'; then
+            FAIL="run_worker_first is $RWF"
+          fi
+
+          if [ -n "$FAIL" ]; then
+            echo "::error::eve deployment check failed: $FAIL"
+            PREV="${{ steps.deploy.outputs.prev_version }}"
+            if [ -n "$PREV" ]; then
+              echo "⏪ Rolling back eve to $PREV"
+              curl -s -X POST \
+                "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${NAME}/deployments" \
+                -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+                -H "Content-Type: application/json" \
+                -d "{\"strategy\":\"percentage\",\"versions\":[{\"version_id\":\"${PREV}\",\"percentage\":100}]}"
+              echo ""
+            fi
+            exit 1
+          fi
+          echo "✅ eve deployment verified ($BCOUNT bindings)"
+
+      - name: 🔎 Smoke test eve
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          EVE_SCRIPT="${EVE_NAME:-cloud-mail-eve}"
+          BASE="https://${EVE_SCRIPT}.1943357913.workers.dev"
+          API_CODE=$(curl -s -o body.txt -w "%{http_code}" --max-time 30 "$BASE/api/setting/websiteConfig" || echo "000")
+          echo "GET /api/setting/websiteConfig -> $API_CODE"
+          head -c 200 body.txt; echo
+          if [ "$API_CODE" != "200" ]; then
+            echo "::error::eve API unreachable (HTTP $API_CODE)"
+            exit 1
+          fi
+          echo "✅ eve smoke test passed"

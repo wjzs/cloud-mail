@@ -1,0 +1,53 @@
+# cloud-mail-eve 专用部署配置（独立实例，域名 du.edu.kg）
+#
+# 这是一个「模板」：CI 部署时用 sed 把 ${XXX} 占位符替换成 GitHub Secrets 里的值。
+# 本地手动部署：先 export 这些变量，或直接改成本地值后再 deploy。
+#
+#   npx wrangler deploy -c wrangler-eve.toml
+name = "cloud-mail-eve"
+main = "src/index.js"
+compatibility_date = "2025-06-04"
+keep_vars = true
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "db"
+database_name = "cloud-mail-eve"
+database_id = "e1830f0a-46c3-456c-9e95-230bc03046d2"
+
+[[kv_namespaces]]
+binding = "kv"
+id = "869fc963db2e495e9bb6e4e9503ded4b"
+
+[[send_email]]
+name = "forward"
+
+[ai]
+binding = "ai"
+
+[assets]
+binding = "assets"
+directory = "./dist"
+not_found_handling = "single-page-application"
+run_worker_first = [ "/api/*", "/oss/*", "/static/*", "/attachments/*", "/proxy", "/realtime" ]
+
+[triggers]
+crons = ["0 * * * *"]
+
+[[durable_objects.bindings]]
+name = "ws"
+class_name = "MailHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MailHub"]
+
+[vars]
+ai_model = "@cf/meta/llama-3.1-8b-instruct"
+analysis_cache = false
+orm_log = false
+domain = ["du.edu.kg"]
+admin = "${ADMIN_EVE}"
+jwt_secret = "${JWT_SECRET_EVE}"
