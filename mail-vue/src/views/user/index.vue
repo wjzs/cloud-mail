@@ -1,9 +1,11 @@
 <template>
   <div class="user-box">
     <div class="header-actions">
-      <Icon class="icon" icon="ion:add-outline" width="23" height="23" @click="openAdd"/>
-      <Icon class="icon icon-batch" icon="mingcute:add-circle-line" width="22" height="22"
-            :title="t('batchAddUser')" @click="openBatchAdd"/>
+      <Icon class="icon" icon="ion:add-outline" width="23" height="23" :title="t('addUser')" @click="openAdd"/>
+      <el-button class="batch-entry" size="small" type="primary" plain @click="openBatchAdd">
+        <Icon icon="mdi:user-plus" width="16" height="16" style="margin-right: 4px"/>
+        {{ t('batchAddUser') }}
+      </el-button>
       <div class="search">
         <el-input
             v-model="params.email"
@@ -1358,6 +1360,18 @@ function adjustWidth() {
 
   .icon {
     cursor: pointer;
+  }
+
+  /* [custom] 批量添加入口：做成带文字的按钮，比纯图标更好认 */
+  .batch-entry {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+
+    :deep(span) {
+      display: inline-flex;
+      align-items: center;
+    }
   }
 }
 
