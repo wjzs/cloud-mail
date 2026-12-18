@@ -207,6 +207,8 @@
          原因：本文件 :deep(.el-dialog){width:400px!important} 会压住 el-dialog 的宽度，
          Element Plus 弹窗的样式层叠又多，之前出现过「遮罩变暗但内容空白」。
          自绘后样式只由本组件 scoped CSS 控制，不依赖 Element Plus 的 class 结构。 -->
+    <!-- [custom] 批量添加弹层（BillionMail 风格：域名 + 前缀 + 数量 自动生成）
+         自绘弹层，避免 el-dialog 的样式层叠问题 -->
     <Teleport to="body">
       <div v-if="showBatchAdd" class="batch-mask" @click.self="closeBatchAdd">
         <div class="batch-panel" role="dialog" aria-modal="true" :aria-label="t('batchAddUser')">
@@ -218,43 +220,32 @@
             <div class="batch-container">
               <el-alert class="batch-tip" :title="t('batchAddTip')" type="info" :closable="false" show-icon/>
 
-              <div class="batch-row">
-                <span class="batch-label">{{ t('batchDefaultDomain') }}</span>
-                <el-select v-model="batchForm.domain" :placeholder="t('select')" class="batch-domain">
+              <div class="batch-field">
+                <span class="batch-label">{{ t('batchDomain') }}</span>
+                <el-select v-model="batchForm.domain" :placeholder="t('select')" class="batch-input">
                   <el-option v-for="item in domainList" :key="item" :label="item" :value="item.replace('@','')"/>
                 </el-select>
-                <span class="batch-hint">{{ t('batchDomainHint') }}</span>
               </div>
 
-              <el-input
-                  class="batch-textarea"
-                  v-model="batchForm.text"
-                  type="textarea"
-                  :rows="9"
-                  resize="vertical"
-                  :placeholder="t('batchPlaceholder')"
-              />
-
-              <div class="batch-row">
-                <el-input v-model="batchForm.password" type="text" class="batch-pwd"
-                          :placeholder="t('batchPasswordPlaceholder')"/>
-                <el-checkbox v-model="batchForm.overwritePassword">{{ t('batchOverwritePwd') }}</el-checkbox>
+              <div class="batch-field">
+                <span class="batch-label">{{ t('batchPrefix') }}</span>
+                <el-input v-model="batchForm.prefix" class="batch-input" maxlength="60"
+                          :placeholder="t('batchPrefixPlaceholder')"/>
               </div>
 
-              <div class="batch-row">
-                <el-select v-model="batchForm.type" :placeholder="t('perm')" class="batch-role">
+              <div class="batch-field">
+                <span class="batch-label">{{ t('batchCount') }}</span>
+                <el-input-number v-model="batchForm.count" class="batch-input" :min="1" :max="200" :step="1"/>
+              </div>
+
+              <div class="batch-field">
+                <span class="batch-label">{{ t('perm') }}</span>
+                <el-select v-model="batchForm.type" :placeholder="t('perm')" class="batch-input">
                   <el-option v-for="item in roleList" :label="item.name" :value="item.roleId" :key="item.roleId"/>
                 </el-select>
-                <span class="batch-count" :class="batchPreview.cls">{{ batchPreview.text }}</span>
               </div>
 
-              <div class="batch-preview" v-if="batchPreview.invalid.length">
-                <span class="batch-preview-title">{{ t('batchInvalidList') }}</span>
-                <span class="batch-preview-item" v-for="item in batchPreview.invalid.slice(0, 20)" :key="item">{{ item }}</span>
-                <span v-if="batchPreview.invalid.length > 20" class="batch-preview-more">
-                  +{{ batchPreview.invalid.length - 20 }}
-                </span>
-              </div>
+              <div class="batch-sample" v-if="batchSample">{{ batchSample }}</div>
 
               <el-button class="btn" type="primary" @click="submitBatch" :loading="batchLoading"
               >{{ t('batchCreate') }}
@@ -263,13 +254,17 @@
               <div class="batch-result" v-if="batchResult">
                 <div class="batch-result-line">
                   <span class="ok">{{ t('batchCreated') }}: {{ batchResult.created }}</span>
-                  <span v-if="batchResult.updated">{{ t('batchUpdated') }}: {{ batchResult.updated }}</span>
                   <span class="skip">{{ t('batchSkipped') }}: {{ batchResult.skipped }}</span>
                   <span class="fail">{{ t('batchFailed') }}: {{ batchResult.failed }}</span>
                 </div>
-                <div class="batch-result-pwd" v-if="batchResult.password">
-                  {{ t('batchPwdUsed') }}: <code>{{ batchResult.password }}</code>
+                <div class="batch-result-list" v-if="batchResult.items && batchResult.items.length">
+                  <div class="batch-result-item" v-for="item in batchResult.items" :key="item.email">
+                    <span class="batch-result-email">{{ item.email }}</span>
+                    <code class="batch-result-pwd">{{ item.password }}</code>
+                  </div>
                 </div>
+                <el-button v-if="batchResult.items && batchResult.items.length" size="small" class="batch-copy-btn"
+                           @click="copyBatchResult">{{ t('batchCopy') }}</el-button>
               </div>
             </div>
           </div>
@@ -463,7 +458,6 @@ import {
   userSetType,
   userAdd,
   userBatchAdd,
-  userBatchPreview,
   userRestSendCount,
   userRestore,
   userDeleteAccount,
@@ -567,13 +561,11 @@ const showBatchAdd = ref(false)
 const batchLoading = ref(false)
 const batchResult = ref(null)
 const batchForm = reactive({
-  text: '',
   domain: (settingStore.domainList[0] || '').replace('@', ''),
-  password: '',
-  overwritePassword: false,
+  prefix: '',
+  count: 10,
   type: null,
 })
-const batchParsed = ref({emails: [], invalid: [], duplicated: 0})
 const accountShow = ref(false)
 const addLoading = ref(false);
 const setTypeShow = ref(false)
@@ -807,76 +799,13 @@ function openAdd() {
 
 /* ==================== [custom] 批量添加邮箱 ==================== */
 
-// 实时预览：把输入的每行解析成邮箱，前端先算一遍，不用等接口就有即时反馈
-const batchPreview = computed(() => {
-  const domain = batchForm.domain
-  const seen = new Set()
-  const emails = []
-  let duplicated = 0
-  const invalid = []
-
-  const lines = (batchForm.text || '').split(/[\r\n,;\t]+/)
-  for (const raw of lines) {
-    const line = raw.replace(/(^|\s)(#|\/\/).*$/, '').trim()
-    if (!line) continue
-
-    let candidates = [line]
-    const range = line.match(/^(.*?)\{(\d+)-(\d+)\}(.*)$/)
-    if (range) {
-      const start = Number(range[2])
-      const end = Number(range[3])
-      if (Number.isInteger(start) && Number.isInteger(end) && end >= start && end - start <= 200) {
-        const pad = range[2].length > 1 && range[2].startsWith('0') ? range[2].length : 0
-        candidates = []
-        for (let i = start; i <= end; i++) {
-          const num = pad ? String(i).padStart(pad, '0') : String(i)
-          candidates.push(`${range[1]}${num}${range[4]}`)
-        }
-      }
-    }
-
-    for (const candidate of candidates) {
-      let email = candidate.toLowerCase()
-      if (!email.includes('@')) {
-        if (!domain) {
-          invalid.push(candidate)
-          continue
-        }
-        email = `${email}@${domain}`
-      }
-      const parts = email.split('@')
-      const localPart = parts[0]
-      const ok = parts.length === 2 && localPart && localPart.length <= 64 &&
-          /^[a-z0-9._%+-]+$/i.test(localPart) &&
-          !localPart.startsWith('.') && !localPart.endsWith('.') && !localPart.includes('..') &&
-          /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(parts[1])
-      if (!ok) {
-        invalid.push(candidate)
-        continue
-      }
-      if (seen.has(email)) {
-        duplicated += 1
-        continue
-      }
-      seen.add(email)
-      emails.push(email)
-    }
-  }
-
-  let text
-  let cls = ''
-  if (emails.length === 0) {
-    text = t('batchCountEmpty')
-    cls = 'empty'
-  } else if (emails.length > 200) {
-    text = t('batchCountOver', {num: emails.length, max: 200})
-    cls = 'over'
-  } else {
-    text = t('batchCountReady', {num: emails.length})
-    if (duplicated) text += ` · ${t('batchCountDup', {num: duplicated})}`
-  }
-
-  return {emails, invalid, duplicated, text, cls}
+// 生成规则预览（与后端 batch-user-service.js 的 generate() 一致）
+const batchSample = computed(() => {
+  const domain = batchForm.domain || ''
+  const prefix = (batchForm.prefix || '').trim().toLowerCase() || 'xxxx'
+  const count = Number(batchForm.count) || 0
+  if (!domain || count < 1) return ''
+  return t('batchRule', {prefix, domain, count})
 })
 
 function openBatchAdd() {
@@ -888,11 +817,9 @@ function openBatchAdd() {
 }
 
 function resetBatchForm() {
-  batchForm.text = ''
-  batchForm.password = ''
-  batchForm.overwritePassword = false
+  batchForm.prefix = ''
+  batchForm.count = 10
   batchResult.value = null
-  batchParsed.value = {emails: [], invalid: [], duplicated: 0}
 }
 
 function closeBatchAdd() {
@@ -915,26 +842,36 @@ function onBatchKeydown(e) {
   }
 }
 
+function copyBatchResult() {
+  const items = batchResult.value?.items || []
+  if (!items.length) return
+  const text = items.map(item => `${item.email},${item.password}`).join('\n')
+  const done = () => ElMessage({message: t('batchCopied'), type: 'success', plain: true})
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => {
+      ElMessage({message: t('batchCopyFailed'), type: 'error', plain: true})
+    })
+  } else {
+    ElMessage({message: t('batchCopyFailed'), type: 'error', plain: true})
+  }
+}
+
 function submitBatch() {
   if (batchLoading.value) return
 
-  if (!batchForm.text.trim()) {
-    ElMessage({message: t('batchEmptyInput'), type: 'error', plain: true})
+  if (!batchForm.domain) {
+    ElMessage({message: t('select'), type: 'error', plain: true})
     return
   }
 
-  if (batchPreview.value.emails.length === 0) {
-    ElMessage({message: t('batchEmptyInput'), type: 'error', plain: true})
+  const count = Number(batchForm.count)
+  if (!Number.isInteger(count) || count < 1) {
+    ElMessage({message: t('batchCountInvalid'), type: 'error', plain: true})
     return
   }
 
-  if (batchPreview.value.emails.length > 200) {
-    ElMessage({message: t('batchCountOver', {num: batchPreview.value.emails.length, max: 200}), type: 'error', plain: true})
-    return
-  }
-
-  if (batchForm.password && batchForm.password.length < 6) {
-    ElMessage({message: t('pwdLengthMsg'), type: 'error', plain: true})
+  if (count > 200) {
+    ElMessage({message: t('batchCountOver', {num: count, max: 200}), type: 'error', plain: true})
     return
   }
 
@@ -947,10 +884,9 @@ function submitBatch() {
   batchResult.value = null
 
   userBatchAdd({
-    text: batchForm.text,
     domain: batchForm.domain,
-    password: batchForm.password,
-    overwritePassword: batchForm.overwritePassword,
+    prefix: batchForm.prefix,
+    count,
     type: batchForm.type
   }).then(data => {
     batchResult.value = data
@@ -961,7 +897,6 @@ function submitBatch() {
       plain: true
     })
     if (data.created > 0) {
-      batchForm.text = ''
       getUserList(false)
     }
   }).finally(() => {
@@ -1668,95 +1603,41 @@ function adjustWidth() {
   align-items: start;
 }
 
-/* [custom] 批量添加邮箱 */
+/* [custom] 批量添加邮箱（BillionMail 风格表单） */
 .batch-container {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  /* 兜底：内容必须可见，避免父级 flex/overflow 让高度塌成 0 */
-  min-height: 120px;
   width: 100%;
-  visibility: visible;
 }
 
 .batch-tip {
   margin-bottom: 2px;
 }
 
-.batch-row {
+.batch-field {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 12px;
 }
 
 .batch-label {
+  flex: 0 0 84px;
   font-size: 13px;
   opacity: 0.75;
   white-space: nowrap;
 }
 
-.batch-hint {
-  font-size: 12px;
-  opacity: 0.55;
-}
-
-.batch-domain {
-  width: 200px;
-}
-
-.batch-role {
-  width: 180px;
-}
-
-.batch-pwd {
+.batch-input {
   flex: 1;
-  min-width: 200px;
+  min-width: 0;
 }
 
-.batch-count {
-  font-size: 13px;
-  margin-left: auto;
-  color: var(--el-color-primary);
-  white-space: nowrap;
-
-  &.empty {
-    color: var(--el-text-color-placeholder);
-  }
-
-  &.over {
-    color: var(--el-color-danger);
-  }
-}
-
-.batch-preview {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
+.batch-sample {
   font-size: 12px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--el-fill-color-lighter);
-  max-height: 90px;
-  overflow-y: auto;
-}
-
-.batch-preview-title {
-  color: var(--el-color-danger);
-  font-weight: 500;
-}
-
-.batch-preview-item {
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--el-color-danger-light-9);
-  color: var(--el-color-danger);
-  word-break: break-all;
-}
-
-.batch-preview-more {
   opacity: 0.6;
+  line-height: 1.6;
+  word-break: break-all;
 }
 
 .batch-result {
@@ -1766,7 +1647,7 @@ function adjustWidth() {
   font-size: 13px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .batch-result-line {
@@ -1787,10 +1668,39 @@ function adjustWidth() {
   }
 }
 
-.batch-result-pwd code {
-  padding: 2px 6px;
+.batch-result-list {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
   border-radius: 4px;
   background: var(--el-fill-color);
-  user-select: all;
 }
+
+.batch-result-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.batch-result-email {
+  word-break: break-all;
+}
+
+.batch-result-pwd {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--el-bg-color-overlay, #fff);
+  user-select: all;
+  flex-shrink: 0;
+}
+
+.batch-copy-btn {
+  align-self: flex-start;
+}
+
 </style>

@@ -31,11 +31,6 @@ export function userBatchAdd(form) {
     return http.post('/user/batchAdd', form, {timeout: 120000})
 }
 
-// [custom] 批量添加前的解析预览
-export function userBatchPreview(form) {
-    return http.post('/user/batchPreview', form, {noMsg: true})
-}
-
 export function userRestSendCount(userId) {
     return http.put('/user/resetSendCount', {userId})
 }

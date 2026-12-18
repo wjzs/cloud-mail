@@ -8,178 +8,104 @@ import emailUtils from '../utils/email-utils';
 import accountService from './account-service';
 import reqUtils from '../utils/req-utils';
 import { isDel } from '../const/entity-const';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { t } from '../i18n/i18n';
 import dayjs from 'dayjs';
 
 // 单次批量创建上限，防止一次请求打爆 Worker（子请求/CPU 时间有限）
 const MAX_BATCH = 200;
 
+// D1 对单条 SQL 的绑定参数数量有上限（约 100 个）：
+// user 表插入 10 列 -> 每批最多 9 行；account 表 4 列 -> 每批最多 20 行；
+// 查询已存在邮箱时按 50 条一批做 IN 查询。
+const USER_CHUNK = 9;
+const ACCOUNT_CHUNK = 20;
+const QUERY_CHUNK = 50;
+const RANDOM_LETTERS = 'abcdefghijklmnopqrstuvwxyz';
+
 /**
- * [custom] 批量创建邮箱账号（对齐 BillionMail 的快速批量添加体验）。
+ * [custom] 批量创建邮箱账号 —— 复刻 BillionMail 的「批量添加」逻辑。
  *
- * 支持两种写法混用：
- *   1. 带域名：user1@example.com、user2@example.org
- *   2. 纯用户名：user1、user2 —— 统一落到 selectedDomain 指定的域名
- *
- * 也支持区间展开：sales{1-20}@example.com，省去手写 20 行。
+ * BillionMail 的做法（core/internal/service/mail_boxes/mail_boxes.go BatchAdd）：
+ *   1. 表单字段：域名 domain、邮箱前缀 prefix、邮箱数量 count（另有配额，本项目无配额概念）
+ *   2. 前缀留空时，服务端随机生成 4 位小写字母
+ *   3. 前缀只允许 字母 / 数字 / 下划线 / 短横线
+ *   4. 第 i 个邮箱 = `{prefix}{i}{2 位随机小写字母}@{domain}`，i 从 0 开始
+ *   5. 每个邮箱独立随机 8 位密码（字母 + 数字）
+ *   6. 分批入库（BillionMail 每批 100，这里受 D1 参数上限限制按 9 行一批）
  */
 const batchUserService = {
 
-	/**
-	 * 把用户输入的原始文本解析成邮箱地址数组。
-	 * 去重（大小写不敏感）、跳过空行与注释行、保留出现顺序。
-	 */
-	parseInput(rawText, selectedDomain) {
-		if (typeof rawText !== 'string' || !rawText.trim()) {
-			return { emails: [], invalid: [], duplicated: 0 };
+	/** 随机 2 位小写字母（BillionMail 用 a-z 的 ASCII 码随机生成） */
+	randomLetters(len) {
+		let out = '';
+		for (let i = 0; i < len; i++) {
+			out += RANDOM_LETTERS.charAt(Math.floor(Math.random() * RANDOM_LETTERS.length));
 		}
-
-		const domain = (selectedDomain || '').trim().replace(/^@/, '');
-		const invalid = [];
-		const seen = new Set();
-		const emails = [];
-		let duplicated = 0;
-
-		// 逗号 / 分号 / 空格 / 制表符 也视作分隔符，方便从表格里整列粘贴
-		const lines = rawText.split(/[\r\n,;\t]+/);
-
-		for (const rawLine of lines) {
-			// 允许 # 或 // 开头写注释
-			const line = rawLine.replace(/(^|\s)(#|\/\/).*$/, '').trim();
-			if (!line) continue;
-
-			let candidates;
-			const rangeMatch = line.match(/^(.*?)\{(\d+)-(\d+)\}(.*)$/);
-			if (rangeMatch) {
-				candidates = this.expandRange(rangeMatch);
-			} else {
-				candidates = [line];
-			}
-
-			for (const candidate of candidates) {
-				const normalized = this.normalizeEmail(candidate, domain);
-				if (!normalized) {
-					invalid.push(candidate);
-					continue;
-				}
-				const key = normalized.toLowerCase();
-				if (seen.has(key)) {
-					duplicated += 1;
-					continue;
-				}
-				seen.add(key);
-				emails.push(normalized);
-			}
-		}
-
-		return { emails, invalid, duplicated };
+		return out;
 	},
 
 	/**
-	 * 展开 sales{1-20}@example.com 这类区间写法。
-	 * 数字位数保持不变（1-9 补不补零跟随左边界，例如 01-09 会补零）。
+	 * 按 BillionMail 规则生成要创建的邮箱列表。
+	 * @returns {Array<{email: string, password: string, localPart: string}>}
 	 */
-	expandRange(match) {
-		const [, prefix, startText, endText, suffix] = match;
-		const start = Number(startText);
-		const end = Number(endText);
-
-		if (!Number.isInteger(start) || !Number.isInteger(end) || end < start) {
-			return [match[0]];
+	generate(prefix, count, domain) {
+		let pre = (prefix || '').trim().toLowerCase();
+		// 前缀留空 -> 随机 4 位小写字母（BillionMail 相同行为）
+		if (!pre) {
+			pre = this.randomLetters(4);
+		}
+		if (!/^[a-z0-9_-]+$/.test(pre)) {
+			throw new BizError(t('batchPrefixInvalid'));
+		}
+		if (!Number.isInteger(count) || count < 1) {
+			throw new BizError(t('batchCountInvalid'));
+		}
+		if (count > MAX_BATCH) {
+			throw new BizError(t('batchTooMany', { max: MAX_BATCH }));
 		}
 
-		// 防止 {1-999999} 这种把内存打爆
-		if (end - start > MAX_BATCH) {
-			throw new BizError(t('batchRangeTooLarge', { max: MAX_BATCH }));
+		const list = [];
+		for (let i = 0; i < count; i++) {
+			const localPart = `${pre}${i}${this.randomLetters(2)}`;
+			list.push({
+				email: `${localPart}@${domain}`,
+				localPart,
+				// 每个邮箱独立的 8 位随机密码（BillionMail 同款：字母 + 数字）
+				password: cryptoUtils.genRandomPwd(8)
+			});
 		}
-
-		const padTo = startText.length > 1 && startText.startsWith('0') ? startText.length : 0;
-		const result = [];
-		for (let i = start; i <= end; i++) {
-			const num = padTo ? String(i).padStart(padTo, '0') : String(i);
-			result.push(`${prefix}${num}${suffix}`);
-		}
-		return result;
+		return list;
 	},
 
 	/**
-	 * 补齐域名并做基础格式校验，不合法返回 null。
-	 */
-	normalizeEmail(input, domain) {
-		const value = String(input).trim().toLowerCase();
-		if (!value) return null;
-
-		let email;
-		if (value.includes('@')) {
-			const parts = value.split('@');
-			if (parts.length !== 2) return null;
-			email = value;
-		} else {
-			if (!domain) return null;
-			email = `${value}@${domain}`;
-		}
-
-		const localPart = email.split('@')[0];
-		if (!localPart || localPart.length > 64) return null;
-		if (!/^[a-z0-9._%+-]+$/i.test(localPart)) return null;
-		if (localPart.startsWith('.') || localPart.endsWith('.') || localPart.includes('..')) return null;
-
-		const emailDomain = emailUtils.getDomain(email);
-		if (!emailDomain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(emailDomain)) return null;
-
-		return email;
-	},
-
-	/**
-	 * 批量创建。只做「校验 → 哈希 → 批量入库」，逐条返回结果，
-	 * 部分失败不影响其它条目（BillionMail 也是这个语义）。
+	 * 批量创建。
+	 * 返回创建成功的邮箱 + 密码清单（密码只在此时能看到，需前端提示保存）。
 	 */
 	async batchAdd(c, params) {
-		const { text, domain, password, overwritePassword } = params;
-		let type = params.type;
+		const { domain, prefix } = params || {};
+		let count = Number(params?.count);
+		let type = params?.type;
 
 		const allowedDomains = c.env.domain;
 		if (!Array.isArray(allowedDomains) || allowedDomains.length === 0) {
 			throw new BizError(t('noDomainVariable'));
 		}
 
-		const { emails, invalid, duplicated } = this.parseInput(text, domain);
-
-		if (emails.length === 0) {
-			throw new BizError(t('batchEmptyInput'));
+		const emailDomain = (domain || '').trim().toLowerCase().replace(/^@/, '');
+		if (!emailDomain || !allowedDomains.includes(emailDomain)) {
+			throw new BizError(t('notEmailDomain'));
 		}
 
-		if (emails.length > MAX_BATCH) {
-			throw new BizError(t('batchTooMany', { max: MAX_BATCH }));
+		if (!Number.isInteger(count)) {
+			count = 10;
 		}
 
-		if (password && password.length < 6) {
-			throw new BizError(t('pwdMinLength'));
-		}
+		const generated = this.generate(prefix, count, emailDomain);
 
-		// 校验域名是否在当前部署允许的域名列表内
-		const domainCheckFailed = [];
-		const validEmails = [];
-		for (const email of emails) {
-			const emailDomain = emailUtils.getDomain(email);
-			if (!allowedDomains.includes(emailDomain)) {
-				domainCheckFailed.push({ email, reason: t('notEmailDomain') });
-			} else {
-				validEmails.push(email);
-			}
-		}
-
-		if (validEmails.length === 0) {
-			return {
-				total: emails.length,
-				created: 0,
-				skipped: 0,
-				failed: domainCheckFailed.length,
-				duplicated,
-				invalid,
-				results: domainCheckFailed
-			};
+		// 本地部分不能超过 64 个字符（RFC 5321），超了直接报错而不是入库后收不到信
+		if (generated.some(item => item.localPart.length > 64)) {
+			throw new BizError(t('batchPrefixInvalid'));
 		}
 
 		let role;
@@ -189,57 +115,44 @@ const batchUserService = {
 		} else {
 			role = await roleService.selectById(c, type);
 		}
-
 		if (!role) {
 			throw new BizError(t('roleNotExist'));
 		}
 
-		// 一次性查出已存在的账号，避免逐条查询（批量性能关键）
-		const existingRows = await orm(c)
-			.select({ email: account.email, isDel: account.isDel, userId: account.userId })
-			.from(account)
-			.all();
-
-		const existingMap = new Map();
-		for (const row of existingRows) {
-			existingMap.set(row.email.toLowerCase(), row);
+		// 查已存在的账号，按批 IN 查询（避免一次绑定参数过多）
+		const existingSet = new Set();
+		for (let i = 0; i < generated.length; i += QUERY_CHUNK) {
+			const chunkEmails = generated.slice(i, i + QUERY_CHUNK).map(item => item.email);
+			const rows = await orm(c)
+				.select({ email: account.email })
+				.from(account)
+				.where(inArray(account.email, chunkEmails))
+				.all();
+			for (const row of rows) {
+				existingSet.add(row.email.toLowerCase());
+			}
 		}
 
-		const defaultPassword = password || cryptoUtils.genRandomPwd(10);
 		const now = dayjs().format('YYYY-MM-DD HH:mm:ss');
 		const activeIp = reqUtils.getIp(c);
 		const { os, browser, device } = reqUtils.getUserAgent(c);
 
-		const results = [...domainCheckFailed];
-		const userRows = [];
-		const accountRows = [];
-
-		for (const email of validEmails) {
-			const existing = existingMap.get(email.toLowerCase());
-
-			if (existing) {
-				// 已存在：默认跳过。勾选 overwritePassword 时重置这些账号的密码，方便「补齐旧账号」。
-				if (overwritePassword && existing.isDel !== isDel.DELETE && password) {
-					const { salt, hash } = await cryptoUtils.hashPassword(password);
-					await orm(c)
-						.update(user)
-						.set({ password: hash, salt })
-						.where(eq(user.userId, existing.userId))
-						.run();
-					results.push({ email, status: 'updated', reason: t('batchPwdReset') });
-				} else {
-					results.push({
-						email,
-						status: 'skipped',
-						reason: existing.isDel === isDel.DELETE ? t('isDelUser') : t('isRegAccount')
-					});
-				}
+		const toCreate = [];
+		let skipped = 0;
+		for (const item of generated) {
+			if (existingSet.has(item.email.toLowerCase())) {
+				skipped += 1;
 				continue;
 			}
+			toCreate.push(item);
+		}
 
-			const { salt, hash } = await cryptoUtils.hashPassword(defaultPassword);
+		// 逐条生成 hash（crypto 哈希是异步的，保持原有 hashPassword 逻辑）
+		const userRows = [];
+		for (const item of toCreate) {
+			const { salt, hash } = await cryptoUtils.hashPassword(item.password);
 			userRows.push({
-				email,
+				email: item.email,
 				password: hash,
 				salt,
 				type,
@@ -250,47 +163,41 @@ const batchUserService = {
 				browser,
 				device
 			});
-			results.push({ email, status: 'created' });
 		}
 
-		if (userRows.length > 0) {
-			// D1 对单条 SQL 的绑定参数数量有上限（约 100 个），
-			// user 表插入 10 列 → 每批最多 9 行；account 表 4 列 → 每批最多 20 行。
-			const USER_CHUNK = 9;
-			const ACCOUNT_CHUNK = 20;
+		const insertedEmails = [];
+		const accountRows = [];
 
-			for (let i = 0; i < userRows.length; i += USER_CHUNK) {
-				const chunk = userRows.slice(i, i + USER_CHUNK);
-				const inserted = await orm(c).insert(user).values(chunk).returning().all();
-				for (const row of inserted) {
-					accountRows.push({
-						userId: row.userId,
-						email: row.email,
-						type: row.type,
-						name: emailUtils.getName(row.email)
-					});
-				}
-			}
-
-			for (let i = 0; i < accountRows.length; i += ACCOUNT_CHUNK) {
-				await accountService.insertList(c, accountRows.slice(i, i + ACCOUNT_CHUNK));
+		for (let i = 0; i < userRows.length; i += USER_CHUNK) {
+			const chunk = userRows.slice(i, i + USER_CHUNK);
+			const inserted = await orm(c).insert(user).values(chunk).returning().all();
+			for (const row of inserted) {
+				insertedEmails.push(row.email);
+				accountRows.push({
+					userId: row.userId,
+					email: row.email,
+					type: row.type,
+					name: emailUtils.getName(row.email)
+				});
 			}
 		}
 
-		const created = results.filter(item => item.status === 'created').length;
-		const updated = results.filter(item => item.status === 'updated').length;
-		const skipped = results.filter(item => item.status === 'skipped').length;
+		for (let i = 0; i < accountRows.length; i += ACCOUNT_CHUNK) {
+			await accountService.insertList(c, accountRows.slice(i, i + ACCOUNT_CHUNK));
+		}
+
+		// 返回创建成功的账号 + 明文密码（密码数据库里是哈希，之后无法还原，必须此时给管理员）
+		const createdSet = new Set(insertedEmails.map(e => e.toLowerCase()));
+		const items = toCreate
+			.filter(item => createdSet.has(item.email.toLowerCase()))
+			.map(item => ({ email: item.email, password: item.password }));
 
 		return {
-			total: emails.length,
-			created,
-			updated,
-			skipped: skipped + duplicated,
-			failed: results.filter(item => item.status === 'failed').length + invalid.length,
-			duplicated,
-			invalid,
-			password: created > 0 || updated > 0 ? defaultPassword : undefined,
-			results
+			total: generated.length,
+			created: items.length,
+			skipped,
+			failed: generated.length - items.length, // 实际失败数（插入时抛错会直接 500，这里通常是 0）
+			items
 		};
 	}
 };

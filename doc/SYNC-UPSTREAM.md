@@ -25,21 +25,31 @@
 
 ## 新增功能：批量添加邮箱（2026-12-18）
 
-为对齐 BillionMail 的批量建号体验而加，文件独立，尽量不碰上游代码：
+对齐 BillionMail 的批量建号方式（非粘贴邮箱列表，而是**前缀 + 数量自动生成**）。
+参考实现：BillionMail `core/internal/service/mail_boxes/mail_boxes.go` 的 `BatchAdd`
+与 `core/frontend/src/views/mailbox/components/MailboxBatchAdd.vue`。
+
+流程：
+
+1. 弹层表单填三项：**域名**（项目域名下拉）、**邮箱前缀**、**邮箱数量**（1–200，默认 10）
+   （另保留本项目的**角色**字段，BillionMail 无此概念）
+2. 服务端按 `{prefix}{序号}{2位随机小写字母}@{domain}` 生成邮箱，序号从 0 开始，
+   前缀留空时随机 4 位小写字母；每个邮箱生成独立的 8 位随机密码
+3. 分块入库后返回「邮箱 + 明文密码」清单，前端可一键复制（密码只入库为哈希，过后无法找回）
+
+文件清单：
 
 - `mail-worker/src/service/batch-user-service.js` —— **全新文件**，批量创建全部逻辑在这里
-- `mail-worker/src/api/user-api.js` —— 加两行路由 `POST /user/batchAdd`、`POST /user/batchPreview`
-- `mail-worker/src/security/security.js` —— `requirePerms` 加两条路径，`premKey['user:add']` 加对应映射（复用已有权限，**不需要改数据库里的角色数据**）
+- `mail-worker/src/api/user-api.js` —— 一行路由 `POST /user/batchAdd`
+- `mail-worker/src/security/security.js` —— `requirePerms` 加路径，`premKey['user:add']` 加映射（复用已有权限，**不需要改数据库里的角色数据**）
 - `mail-worker/src/i18n/{zh,en}.js`、`mail-vue/src/i18n/{zh,en}.js` —— `batch*` 开头的文案
-- `mail-vue/src/request/user.js` —— `userBatchAdd` / `userBatchPreview`
-- `mail-vue/src/views/user/index.vue` —— 工具栏图标 + 批量对话框 + `batchPreview` 实时预览计算属性
+- `mail-vue/src/request/user.js` —— `userBatchAdd`
+- `mail-vue/src/views/user/index.vue` —— 工具栏入口 + 自绘批量弹层（`Teleport` + `.batch-mask/.batch-panel`，**不用 el-dialog**，避免被本页 `:deep(.el-dialog){width:400px!important}` 压住）
 
-支持：纯用户名补默认域名、完整邮箱、`sales{1-20}@example.com` 区间展开、逗号/分号/表格整列粘贴、大小写不敏感去重、统一密码或自动生成、可选重置已存在账号密码。
+**性能相关**：D1 单条 SQL 绑定参数有上限，批量插入按 `user` 9 行/批、`account` 20 行/批切分，
+查已存在邮箱按 50 条一批做 `IN` 查询，改为一次性插入会报参数过多。单次上限 200 个（`MAX_BATCH`）。
 
-**性能相关**：D1 单条 SQL 绑定参数有上限，批量插入按 `user` 9 行/批、`account` 20 行/批切分，别改成一次性插入。
-单次上限 200 个（`MAX_BATCH`），超出前端会拦。
-
-同步上游时这块基本不会冲突：只要 `user-api.js` 里那两行、`security.js` 里那两处映射还在即可。
+同步上游时这块基本不会冲突：只要 `user-api.js` 里那一行路由、`security.js` 里那两处映射还在即可。
 
 
 ## 两个实例与部署方式

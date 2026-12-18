@@ -35,16 +35,9 @@ app.post('/user/add', async (c) => {
 	return c.json(result.ok());
 });
 
-// [custom] 批量添加邮箱（BillionMail 风格的快速批量创建）
+// [custom] 批量添加邮箱（BillionMail 风格：域名 + 前缀 + 数量）
 app.post('/user/batchAdd', async (c) => {
 	const data = await batchUserService.batchAdd(c, await c.req.json());
-	return c.json(result.ok(data));
-});
-
-// [custom] 批量添加前先解析预览，让前端能先看到将创建哪些、哪些重复
-app.post('/user/batchPreview', async (c) => {
-	const { text, domain } = await c.req.json();
-	const data = batchUserService.parseInput(text, domain);
 	return c.json(result.ok(data));
 });
 
