@@ -3,7 +3,7 @@
     <div class="header-actions">
       <Icon class="icon" icon="ion:add-outline" width="23" height="23" :title="t('addUser')" @click="openAdd"/>
       <el-button class="batch-entry" size="small" type="primary" plain @click="openBatchAdd">
-        <Icon icon="mdi:user-plus" width="16" height="16" style="margin-right: 4px"/>
+        <Icon icon="fa7-solid:user-plus" width="16" height="16" style="margin-right: 4px"/>
         {{ t('batchAddUser') }}
       </el-button>
       <div class="search">
@@ -203,66 +203,79 @@
         </el-button>
       </div>
     </el-dialog>
-    <el-dialog class="batch-dialog" v-model="showBatchAdd" :title="t('batchAddUser')" width="620"
-               @closed="resetBatchForm">
-      <div class="batch-container">
-        <el-alert class="batch-tip" :title="t('batchAddTip')" type="info" :closable="false" show-icon/>
-
-        <div class="batch-row">
-          <span class="batch-label">{{ t('batchDefaultDomain') }}</span>
-          <el-select v-model="batchForm.domain" :placeholder="t('select')" class="batch-domain">
-            <el-option v-for="item in domainList" :key="item" :label="item" :value="item.replace('@','')"/>
-          </el-select>
-          <span class="batch-hint">{{ t('batchDomainHint') }}</span>
-        </div>
-
-        <el-input
-            class="batch-textarea"
-            v-model="batchForm.text"
-            type="textarea"
-            :rows="9"
-            resize="vertical"
-            :placeholder="t('batchPlaceholder')"
-        />
-
-        <div class="batch-row">
-          <el-input v-model="batchForm.password" type="text" class="batch-pwd"
-                    :placeholder="t('batchPasswordPlaceholder')"/>
-          <el-checkbox v-model="batchForm.overwritePassword">{{ t('batchOverwritePwd') }}</el-checkbox>
-        </div>
-
-        <div class="batch-row">
-          <el-select v-model="batchForm.type" :placeholder="t('perm')" class="batch-role">
-            <el-option v-for="item in roleList" :label="item.name" :value="item.roleId" :key="item.roleId"/>
-          </el-select>
-          <span class="batch-count" :class="batchPreview.cls">{{ batchPreview.text }}</span>
-        </div>
-
-        <div class="batch-preview" v-if="batchPreview.invalid.length">
-          <span class="batch-preview-title">{{ t('batchInvalidList') }}</span>
-          <span class="batch-preview-item" v-for="item in batchPreview.invalid.slice(0, 20)" :key="item">{{ item }}</span>
-          <span v-if="batchPreview.invalid.length > 20" class="batch-preview-more">
-            +{{ batchPreview.invalid.length - 20 }}
-          </span>
-        </div>
-
-        <el-button class="btn" type="primary" @click="submitBatch" :loading="batchLoading"
-        >{{ t('batchCreate') }}
-        </el-button>
-
-        <div class="batch-result" v-if="batchResult">
-          <div class="batch-result-line">
-            <span class="ok">{{ t('batchCreated') }}: {{ batchResult.created }}</span>
-            <span v-if="batchResult.updated">{{ t('batchUpdated') }}: {{ batchResult.updated }}</span>
-            <span class="skip">{{ t('batchSkipped') }}: {{ batchResult.skipped }}</span>
-            <span class="fail">{{ t('batchFailed') }}: {{ batchResult.failed }}</span>
+    <!-- [custom] 批量添加弹层：自绘，不用 el-dialog。
+         原因：本文件 :deep(.el-dialog){width:400px!important} 会压住 el-dialog 的宽度，
+         Element Plus 弹窗的样式层叠又多，之前出现过「遮罩变暗但内容空白」。
+         自绘后样式只由本组件 scoped CSS 控制，不依赖 Element Plus 的 class 结构。 -->
+    <Teleport to="body">
+      <div v-if="showBatchAdd" class="batch-mask" @click.self="closeBatchAdd">
+        <div class="batch-panel" role="dialog" aria-modal="true" :aria-label="t('batchAddUser')">
+          <div class="batch-panel-head">
+            <span class="batch-panel-title">{{ t('batchAddUser') }}</span>
+            <button type="button" class="batch-panel-close" :aria-label="t('cancel')" @click="closeBatchAdd">✕</button>
           </div>
-          <div class="batch-result-pwd" v-if="batchResult.password">
-            {{ t('batchPwdUsed') }}: <code>{{ batchResult.password }}</code>
+          <div class="batch-panel-body">
+            <div class="batch-container">
+              <el-alert class="batch-tip" :title="t('batchAddTip')" type="info" :closable="false" show-icon/>
+
+              <div class="batch-row">
+                <span class="batch-label">{{ t('batchDefaultDomain') }}</span>
+                <el-select v-model="batchForm.domain" :placeholder="t('select')" class="batch-domain">
+                  <el-option v-for="item in domainList" :key="item" :label="item" :value="item.replace('@','')"/>
+                </el-select>
+                <span class="batch-hint">{{ t('batchDomainHint') }}</span>
+              </div>
+
+              <el-input
+                  class="batch-textarea"
+                  v-model="batchForm.text"
+                  type="textarea"
+                  :rows="9"
+                  resize="vertical"
+                  :placeholder="t('batchPlaceholder')"
+              />
+
+              <div class="batch-row">
+                <el-input v-model="batchForm.password" type="text" class="batch-pwd"
+                          :placeholder="t('batchPasswordPlaceholder')"/>
+                <el-checkbox v-model="batchForm.overwritePassword">{{ t('batchOverwritePwd') }}</el-checkbox>
+              </div>
+
+              <div class="batch-row">
+                <el-select v-model="batchForm.type" :placeholder="t('perm')" class="batch-role">
+                  <el-option v-for="item in roleList" :label="item.name" :value="item.roleId" :key="item.roleId"/>
+                </el-select>
+                <span class="batch-count" :class="batchPreview.cls">{{ batchPreview.text }}</span>
+              </div>
+
+              <div class="batch-preview" v-if="batchPreview.invalid.length">
+                <span class="batch-preview-title">{{ t('batchInvalidList') }}</span>
+                <span class="batch-preview-item" v-for="item in batchPreview.invalid.slice(0, 20)" :key="item">{{ item }}</span>
+                <span v-if="batchPreview.invalid.length > 20" class="batch-preview-more">
+                  +{{ batchPreview.invalid.length - 20 }}
+                </span>
+              </div>
+
+              <el-button class="btn" type="primary" @click="submitBatch" :loading="batchLoading"
+              >{{ t('batchCreate') }}
+              </el-button>
+
+              <div class="batch-result" v-if="batchResult">
+                <div class="batch-result-line">
+                  <span class="ok">{{ t('batchCreated') }}: {{ batchResult.created }}</span>
+                  <span v-if="batchResult.updated">{{ t('batchUpdated') }}: {{ batchResult.updated }}</span>
+                  <span class="skip">{{ t('batchSkipped') }}: {{ batchResult.skipped }}</span>
+                  <span class="fail">{{ t('batchFailed') }}: {{ batchResult.failed }}</span>
+                </div>
+                <div class="batch-result-pwd" v-if="batchResult.password">
+                  {{ t('batchPwdUsed') }}: <code>{{ batchResult.password }}</code>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
-    </el-dialog>
+    </Teleport>
     <el-dialog class="account-dialog" v-model="accountShow" :title="t('userAccount')" @closed="resetAccountList" >
       <el-table :data="accountList" style="height: 480px" v-loading="accountLoading" element-loading-background="transparent" :empty-text="accountLoading ? '' : null">
         <el-table-column property="email" :label="t('emailAccount')" >
@@ -882,6 +895,26 @@ function resetBatchForm() {
   batchParsed.value = {emails: [], invalid: [], duplicated: 0}
 }
 
+function closeBatchAdd() {
+  showBatchAdd.value = false
+}
+
+// ESC 关闭弹层
+watch(showBatchAdd, (visible) => {
+  if (visible) {
+    document.addEventListener('keydown', onBatchKeydown)
+  } else {
+    document.removeEventListener('keydown', onBatchKeydown)
+    resetBatchForm()
+  }
+})
+
+function onBatchKeydown(e) {
+  if (e.key === 'Escape' && showBatchAdd.value) {
+    closeBatchAdd()
+  }
+}
+
 function submitBatch() {
   if (batchLoading.value) return
 
@@ -1335,6 +1368,74 @@ function adjustWidth() {
   }
 }
 
+/* [custom] 批量添加弹层（自绘，不依赖 el-dialog）*/
+.batch-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 6vh 20px 24px;
+  overflow-y: auto;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.batch-panel {
+  display: flex;
+  flex-direction: column;
+  width: 640px;
+  max-width: 100%;
+  max-height: 88vh;
+  border-radius: 10px;
+  background: var(--el-bg-color-overlay, var(--el-bg-color));
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.24);
+  overflow: hidden;
+}
+
+.batch-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  flex-shrink: 0;
+}
+
+.batch-panel-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.batch-panel-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--el-fill-color);
+    color: var(--el-text-color-primary);
+  }
+}
+
+.batch-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 18px;
+}
+
 .header-actions {
   padding: 9px 15px;
   display: flex;
@@ -1572,6 +1673,10 @@ function adjustWidth() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* 兜底：内容必须可见，避免父级 flex/overflow 让高度塌成 0 */
+  min-height: 120px;
+  width: 100%;
+  visibility: visible;
 }
 
 .batch-tip {
@@ -1687,9 +1792,5 @@ function adjustWidth() {
   border-radius: 4px;
   background: var(--el-fill-color);
   user-select: all;
-}
-
-:deep(.batch-dialog .el-dialog__body) {
-  padding-top: 10px;
 }
 </style>
