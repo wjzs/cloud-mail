@@ -41,6 +41,64 @@
 
 同步上游时这块基本不会冲突：只要 `user-api.js` 里那两行、`security.js` 里那两处映射还在即可。
 
+
+## 两个实例与部署方式
+
+同一份代码部署了两个独立 Worker，各有自己的 D1 / KV / AI 绑定：
+
+| Worker | 域名 | 部署方式 | 配置 |
+|---|---|---|---|
+| `cloud-mail` | `dl.edu.kg`、`eve.edu.pl` | GitHub Actions job `Deploy-cloud-mail` | `wrangler-action.toml`（CI 由 `wrangler.toml` 渲染） |
+| `cloud-mail-eve` | `du.edu.kg` | GitHub Actions job `Deploy-cloud-mail-eve` | `wrangler-eve.toml`（模板，CI 注入密钥） |
+
+两个 job 串行：主实例成功后才跑 eve。eve 的 `EVE_*` secrets 不全时会自动跳过，不影响主实例。
+
+eve 需要的 secrets：`EVE_NAME`、`EVE_DOMAIN`、`EVE_ADMIN`、`EVE_JWT_SECRET`、
+`EVE_D1_DATABASE_ID`、`EVE_KV_NAMESPACE_ID`（都已配好）。
+
+> `wrangler-eve.toml` 里的 `admin` / `jwt_secret` 是 `${ADMIN_EVE}` / `${JWT_SECRET_EVE}`
+> 占位符，CI 用 sed 渲染。**不要把真实密钥直接写进这个文件提交**。
+
+## 2026-12-18 部署故障复盘
+
+同步上游后 CI 连续失败，实际是**两个独立问题叠在一起**，排查顺序值得记下来：
+
+**问题 1：校验正则不认数组形态（已修复）**
+
+上游 v3.6.2 把 `[assets] run_worker_first` 从 `true` 改成了路径数组：
+
+```toml
+run_worker_first = [ "/api/*", "/oss/*", "/static/*", "/attachments/*", "/proxy", "/realtime" ]
+```
+
+但 workflow 的两处校验还写着 `grep -qE '^run_worker_first *= *true'`，直接判失败。
+→ 改成 `'^run_worker_first *= *(true|\[)'`，数组形态再逐条核对必需路径。
+部署后校验同理（`raw_run_worker_first` 现在返回数组而不是 `"true"`），
+不修会误判成路由错误并触发**错误回滚**。
+
+**问题 2：GitHub Secrets 里的 `CLOUDFLARE_API_TOKEN` 已失效**
+
+修好校验后卡在 `🚀 Start deployment`，日志：
+
+```
+✘ A request to the Cloudflare API (/accounts/***/workers/services/***) failed.
+  Authentication error [code: 10000]
+✘ A request to the Cloudflare API (/accounts) failed.
+  Invalid access token [code: 9109]
+```
+
+这是 token 过期/被撤销，跟代码无关。换新 token 后重跑即通过。
+用 REST API 更新 secret 需要 NaCl 加密（`pip install pynacl`），流程见
+`actions/secrets/public-key` → SealedBox 加密 → `PUT /actions/secrets/<NAME>`。
+
+**排查顺序建议**：先看失败在哪一步。
+- 卡在 `Verify generated config` → 是校验逻辑问题（代码）
+- 卡在 `Start deployment` 且报 10000/9109 → 是 token 问题（凭据）
+- 卡在 `Smoke test` → 部署上去了但配置不对，看回滚是否生效
+
+**手动触发 CI**：`workflow_dispatch` 可以，但注意 workflow 的 `paths` 过滤
+只认 `mail-worker/**` 和 `mail-vue/**`，**只改 `.github/workflows/` 不会自动触发**。
+
 ## 标准流程
 
 ```bash
