@@ -234,9 +234,25 @@
               </div>
 
               <div class="batch-field">
+                <span class="batch-label">{{ t('batchLength') }}</span>
+                <el-input-number v-model="batchForm.length" class="batch-input" :min="1" :max="64" :step="1"
+                                 :value-on-clear="null" :placeholder="t('batchLengthPlaceholder')"/>
+              </div>
+
+              <div class="batch-hint-text batch-hint-muted" v-if="!batchForm.length">{{ t('batchLengthHint') }}</div>
+
+              <div class="batch-field">
                 <span class="batch-label">{{ t('batchCount') }}</span>
                 <el-input-number v-model="batchForm.count" class="batch-input" :min="1" :max="200" :step="1"/>
               </div>
+
+              <div class="batch-field">
+                <span class="batch-label">{{ t('batchPassword') }}</span>
+                <el-input v-model="batchForm.password" class="batch-input" maxlength="30" show-password
+                          :placeholder="t('batchPasswordPlaceholder')"/>
+              </div>
+
+              <div class="batch-hint-text" v-if="batchForm.password">{{ t('batchPasswordHint') }}</div>
 
               <div class="batch-field">
                 <span class="batch-label">{{ t('perm') }}</span>
@@ -563,7 +579,9 @@ const batchResult = ref(null)
 const batchForm = reactive({
   domain: (settingStore.domainList[0] || '').replace('@', ''),
   prefix: '',
+  length: null,
   count: 10,
+  password: '',
   type: null,
 })
 const accountShow = ref(false)
@@ -802,9 +820,12 @@ function openAdd() {
 // 生成规则预览（与后端 batch-user-service.js 的 generate() 一致）
 const batchSample = computed(() => {
   const domain = batchForm.domain || ''
-  const prefix = (batchForm.prefix || '').trim().toLowerCase() || 'xxxx'
   const count = Number(batchForm.count) || 0
   if (!domain || count < 1) return ''
+  if (batchForm.length) {
+    return t('batchRuleFixed', {count, length: batchForm.length, domain})
+  }
+  const prefix = (batchForm.prefix || '').trim().toLowerCase() || 'xxxx'
   return t('batchRule', {prefix, domain, count})
 })
 
@@ -818,7 +839,9 @@ function openBatchAdd() {
 
 function resetBatchForm() {
   batchForm.prefix = ''
+  batchForm.length = null
   batchForm.count = 10
+  batchForm.password = ''
   batchResult.value = null
 }
 
@@ -875,6 +898,28 @@ function submitBatch() {
     return
   }
 
+  // 固定用户名长度：前缀 + 序号不能超过总长度
+  const len = batchForm.length
+  if (len) {
+    const prefix = (batchForm.prefix || '').trim().toLowerCase()
+    const maxIndex = String(Math.max(count - 1, 0))
+    if (prefix.length + maxIndex.length > len) {
+      ElMessage({message: t('batchLengthTooShort'), type: 'error', plain: true})
+      return
+    }
+  }
+
+  // 密码留空 = 每个邮箱随机 8 位；填写则为统一密码，长度规则与后端一致（6-30 位）
+  const pwd = (batchForm.password || '').trim()
+  if (pwd && pwd.length < 6) {
+    ElMessage({message: t('pwdLengthMsg'), type: 'error', plain: true})
+    return
+  }
+  if (pwd.length > 30) {
+    ElMessage({message: t('batchPwdOver'), type: 'error', plain: true})
+    return
+  }
+
   if (!batchForm.type) {
     ElMessage({message: t('emptyRole'), type: 'error', plain: true})
     return
@@ -886,7 +931,9 @@ function submitBatch() {
   userBatchAdd({
     domain: batchForm.domain,
     prefix: batchForm.prefix,
+    length: len || null,
     count,
+    password: pwd,
     type: batchForm.type
   }).then(data => {
     batchResult.value = data
@@ -1307,7 +1354,10 @@ function adjustWidth() {
 .batch-mask {
   position: fixed;
   inset: 0;
-  z-index: 3000;
+  /* 必须低于 Element Plus 浮层基准（useZIndex 初始 2000）。
+     写 3000 时 el-select 的下拉（teleport 到 body，z-index 2000+）会被遮罩盖住，
+     表现为「下拉出现在弹层下面、点不到、选不了」。1990 仍远高于页面布局（最高 101）。 */
+  z-index: 1990;
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -1638,6 +1688,19 @@ function adjustWidth() {
   opacity: 0.6;
   line-height: 1.6;
   word-break: break-all;
+}
+
+.batch-hint-text {
+  margin-top: -6px;
+  padding-left: 96px;
+  font-size: 12px;
+  color: var(--el-color-warning);
+  line-height: 1.5;
+}
+
+.batch-hint-text.batch-hint-muted {
+  color: var(--el-text-color-secondary);
+  opacity: 0.75;
 }
 
 .batch-result {

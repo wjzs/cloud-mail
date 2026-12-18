@@ -41,6 +41,8 @@ const zh = {
 	batchTooMany: '单次最多批量创建 {{max}} 个邮箱',
 	batchPrefixInvalid: '邮箱前缀只能包含字母、数字、下划线和短横线，长度不超过 60',
 	batchCountInvalid: '邮箱数量必须是大于 0 的整数',
+	batchLengthInvalid: '用户名长度必须是 1-64 的整数',
+	batchLengthTooShort: '前缀加序号超过了用户名长度，请增大长度或缩短前缀',
 	emptyRegKey: '注册码不能为空',
 	notExistRegKey: '注册码不存在',
 	noRegKeyTotal: '注册码使用次数已耗尽',

@@ -7,6 +7,7 @@ import cryptoUtils from '../utils/crypto-utils';
 import emailUtils from '../utils/email-utils';
 import accountService from './account-service';
 import reqUtils from '../utils/req-utils';
+import settingService from './setting-service';
 import { isDel } from '../const/entity-const';
 import { eq, inArray } from 'drizzle-orm';
 import { t } from '../i18n/i18n';
@@ -31,7 +32,8 @@ const RANDOM_LETTERS = 'abcdefghijklmnopqrstuvwxyz';
  *   2. 前缀留空时，服务端随机生成 4 位小写字母
  *   3. 前缀只允许 字母 / 数字 / 下划线 / 短横线
  *   4. 第 i 个邮箱 = `{prefix}{i}{2 位随机小写字母}@{domain}`，i 从 0 开始
- *   5. 每个邮箱独立随机 8 位密码（字母 + 数字）
+ *   5. 密码：留空则每个邮箱独立随机 8 位（字母 + 数字）；
+ *      传了 password 则所有邮箱共用该密码（6-30 位）
  *   6. 分批入库（BillionMail 每批 100，这里受 D1 参数上限限制按 9 行一批）
  */
 const batchUserService = {
@@ -47,15 +49,13 @@ const batchUserService = {
 
 	/**
 	 * 按 BillionMail 规则生成要创建的邮箱列表。
+	 * @param {string} [password] 统一密码；留空时每个邮箱生成独立随机 8 位密码
+	 * @param {number|string|null} [length] 固定的用户名总长度；留空走默认规则（前缀 + 序号 + 2 位随机字母）
 	 * @returns {Array<{email: string, password: string, localPart: string}>}
 	 */
-	generate(prefix, count, domain) {
+	generate(prefix, count, domain, password, length) {
 		let pre = (prefix || '').trim().toLowerCase();
-		// 前缀留空 -> 随机 4 位小写字母（BillionMail 相同行为）
-		if (!pre) {
-			pre = this.randomLetters(4);
-		}
-		if (!/^[a-z0-9_-]+$/.test(pre)) {
+		if (pre && !/^[a-z0-9_-]+$/.test(pre)) {
 			throw new BizError(t('batchPrefixInvalid'));
 		}
 		if (!Number.isInteger(count) || count < 1) {
@@ -65,14 +65,67 @@ const batchUserService = {
 			throw new BizError(t('batchTooMany', { max: MAX_BATCH }));
 		}
 
+		// 用户名长度：留空 -> 默认规则；否则必须是 1-64 的整数
+		let targetLen = null;
+		if (length !== undefined && length !== null && length !== '') {
+			targetLen = Number(length);
+			if (!Number.isInteger(targetLen) || targetLen < 1 || targetLen > 64) {
+				throw new BizError(t('batchLengthInvalid'));
+			}
+		}
+
+		const sharedPwd = typeof password === 'string' ? password.trim() : '';
+		const genPwd = () => sharedPwd || cryptoUtils.genRandomPwd(8);
+
+		// 情况 1：按固定总长度生成
+		if (targetLen !== null) {
+			const list = [];
+			if (!pre) {
+				// 前缀留空 -> 生成 targetLen 位随机字母，批内去重，撞了重试
+				const used = new Set();
+				for (let i = 0; i < count; i++) {
+					let localPart = '';
+					for (let attempt = 0; attempt < 50; attempt++) {
+						localPart = this.randomLetters(targetLen);
+						if (!used.has(localPart)) break;
+					}
+					if (used.has(localPart)) {
+						// 极短长度下随机空间不够（如长度 2 要 200 个），退化为「序号 + 随机字母」
+						const base = String(i);
+						if (base.length > targetLen) {
+							throw new BizError(t('batchLengthTooShort'));
+						}
+						localPart = base + this.randomLetters(targetLen - base.length);
+					}
+					used.add(localPart);
+					list.push({ email: `${localPart}@${domain}`, localPart, password: genPwd() });
+				}
+			} else {
+				// 前缀 + 序号，不足 targetLen 的位数用随机字母补齐
+				for (let i = 0; i < count; i++) {
+					const base = `${pre}${i}`;
+					if (base.length > targetLen) {
+						throw new BizError(t('batchLengthTooShort'));
+					}
+					const localPart = base + this.randomLetters(targetLen - base.length);
+					list.push({ email: `${localPart}@${domain}`, localPart, password: genPwd() });
+				}
+			}
+			return list;
+		}
+
+		// 情况 2：默认规则（BillionMail）—— 前缀留空则随机 4 位小写字母
+		if (!pre) {
+			pre = this.randomLetters(4);
+		}
 		const list = [];
 		for (let i = 0; i < count; i++) {
 			const localPart = `${pre}${i}${this.randomLetters(2)}`;
 			list.push({
 				email: `${localPart}@${domain}`,
 				localPart,
-				// 每个邮箱独立的 8 位随机密码（BillionMail 同款：字母 + 数字）
-				password: cryptoUtils.genRandomPwd(8)
+				// 指定了统一密码就用它；否则每个邮箱独立的 8 位随机密码（BillionMail 同款：字母 + 数字）
+				password: genPwd()
 			});
 		}
 		return list;
@@ -86,6 +139,16 @@ const batchUserService = {
 		const { domain, prefix } = params || {};
 		let count = Number(params?.count);
 		let type = params?.type;
+		// 可选统一密码：留空则每个邮箱随机 8 位；填写则校验 6-30 位（与登录/改密规则一致）
+		const sharedPassword = typeof params?.password === 'string' ? params.password.trim() : '';
+		if (sharedPassword) {
+			if (sharedPassword.length < 6) {
+				throw new BizError(t('pwdMinLength'));
+			}
+			if (sharedPassword.length > 30) {
+				throw new BizError(t('pwdLengthLimit'));
+			}
+		}
 
 		const allowedDomains = c.env.domain;
 		if (!Array.isArray(allowedDomains) || allowedDomains.length === 0) {
@@ -101,11 +164,21 @@ const batchUserService = {
 			count = 10;
 		}
 
-		const generated = this.generate(prefix, count, emailDomain);
+		const generated = this.generate(prefix, count, emailDomain, sharedPassword, params?.length);
 
+		// 用户名长度/内容与注册、添加邮箱保持同一套规则（系统设置里的：邮箱名最少位数、禁用前缀）
+		const setting = await settingService.query(c);
+		const minPrefixLen = Number(setting.minEmailPrefix) || 0;
+		if (minPrefixLen > 0 && generated.some(item => item.localPart.length < minPrefixLen)) {
+			throw new BizError(t('minEmailPrefix', { msg: minPrefixLen }));
+		}
 		// 本地部分不能超过 64 个字符（RFC 5321），超了直接报错而不是入库后收不到信
 		if (generated.some(item => item.localPart.length > 64)) {
-			throw new BizError(t('batchPrefixInvalid'));
+			throw new BizError(t('emailLengthLimit'));
+		}
+		const bannedPrefix = Array.isArray(setting.emailPrefixFilter) ? setting.emailPrefixFilter : [];
+		if (bannedPrefix.length && generated.some(item => bannedPrefix.some(word => word && item.localPart.includes(word)))) {
+			throw new BizError(t('banEmailPrefix'));
 		}
 
 		let role;

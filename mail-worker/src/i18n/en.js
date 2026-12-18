@@ -41,6 +41,8 @@ const en = {
 	batchTooMany: 'At most {{max}} emails can be created per batch',
 	batchPrefixInvalid: 'Prefix may only contain letters, digits, underscores and hyphens (max 60 chars)',
 	batchCountInvalid: 'Mailbox count must be a positive integer',
+	batchLengthInvalid: 'Username length must be an integer between 1 and 64',
+	batchLengthTooShort: 'Prefix plus index exceeds the username length; increase the length or shorten the prefix',
 	emptyRegKey: 'Invite code cannot be empty',
 	notExistRegKey: 'Invite code does not exist',
 	noRegKeyTotal: 'Invite code usage limit reached',
